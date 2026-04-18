@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.pyo
+.env
+*.egg-info/
+.venv/
+venv/
+.mypy_cache/
+.pytest_cache/
+*.pkl
+node_modules/
+.DS_Store
