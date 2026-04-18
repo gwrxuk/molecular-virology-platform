@@ -309,6 +309,11 @@ elif page == "Prediction":
         with col2:
             model_type = st.selectbox("Model", ["hotspot", "resistance"])
         train_limit = st.slider("Training sequences", 10, 500, 100)
+        if model_type == "resistance":
+            st.caption(
+                "Resistance training is disabled: the API does not fabricate labels. "
+                "Use **Drug Resistance** for literature-based protein scans."
+            )
 
         if st.button("Train", type="primary"):
             with st.spinner("Training model..."):
@@ -321,7 +326,9 @@ elif page == "Prediction":
                         st.success("Model trained successfully!")
                         st.json(data)
                     else:
-                        st.warning(data["error"])
+                        st.warning(data.get("error", "Training failed"))
+                        if data.get("detail"):
+                            st.info(data["detail"])
 
     elif pred_type == "Mutation Hotspots":
         input_method = st.radio("Input", ["From database", "Paste sequence"], key="hotspot_input")
@@ -384,6 +391,10 @@ elif page == "Prediction":
                         st.warning(data["error"])
 
     elif pred_type == "Drug Resistance":
+        st.caption(
+            "Calls use curated literature positions on **protein** sequences only. "
+            "Nucleotide genomes return inconclusive until translated with correct numbering."
+        )
         organism = st.text_input("Organism", "Influenza A virus", key="res_org")
         input_method = st.radio("Input", ["From database", "Paste sequence"], key="res_input")
         seq_id, raw_seq = None, None
@@ -405,11 +416,12 @@ elif page == "Prediction":
             if result and result.get("data"):
                 data = result["data"]
                 if "error" not in data:
-                    col1, col2 = st.columns(2)
-                    col1.metric("Prediction", data.get("ml_prediction", "N/A"))
-                    col2.metric("Confidence", f"{data.get('confidence', 0):.1%}")
-                    if data.get("known_resistance_markers"):
-                        st.subheader("Known Resistance Markers")
-                        st.dataframe(pd.DataFrame(data["known_resistance_markers"]), use_container_width=True)
+                    st.metric("Assessment", data.get("prediction", "N/A").replace("_", " ").title())
+                    if data.get("summary"):
+                        st.write(data["summary"])
+                    markers = data.get("markers") or data.get("known_resistance_markers")
+                    if markers:
+                        st.subheader("Marker scan (sequence-derived)")
+                        st.dataframe(pd.DataFrame(markers), use_container_width=True)
                 else:
                     st.warning(data["error"])

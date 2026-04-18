@@ -87,7 +87,10 @@ def get_stats(db: Session = Depends(get_db)):
     families = {f or "Unknown": c for f, c in family_rows}
 
     source_rows = db.query(ViralSequence.source, func.count()).group_by(ViralSequence.source).all()
-    sources = {str(s): c for s, c in source_rows}
+    sources = {
+        (s.value if hasattr(s, "value") else str(s)): c
+        for s, c in source_rows
+    }
 
     org_rows = (
         db.query(ViralSequence.organism, func.count())
@@ -121,6 +124,17 @@ def _resolve_sequence(db, sequence_id=None, raw_sequence=None):
         seq = db.query(ViralSequence).get(sequence_id)
         if seq:
             return seq.sequence
+    raise HTTPException(400, "Provide sequence_id or raw_sequence")
+
+
+def _resolve_sequence_and_molecule_type(db, sequence_id=None, raw_sequence=None):
+    """Return (sequence, molecule_type). molecule_type is only set for DB rows."""
+    if raw_sequence:
+        return raw_sequence, None
+    if sequence_id:
+        seq = db.query(ViralSequence).get(sequence_id)
+        if seq:
+            return seq.sequence, seq.molecule_type
     raise HTTPException(400, "Provide sequence_id or raw_sequence")
 
 
@@ -217,8 +231,8 @@ def predict_evolution(req: PredictEvolutionRequest, db: Session = Depends(get_db
 
 @router.post("/predict/resistance", response_model=TaskResult, tags=["Prediction"])
 def predict_resistance(req: PredictResistanceRequest, db: Session = Depends(get_db)):
-    seq = _resolve_sequence(db, req.sequence_id, req.raw_sequence)
-    result = resistance_predictor.predict_resistance(seq, req.organism)
+    seq, mol_type = _resolve_sequence_and_molecule_type(db, req.sequence_id, req.raw_sequence)
+    result = resistance_predictor.predict_resistance(seq, req.organism, molecule_type=mol_type)
     return TaskResult(status="ok", data=result)
 
 
@@ -230,6 +244,6 @@ def scan_known_resistance(
     raw_sequence: Optional[str] = None,
     db: Session = Depends(get_db),
 ):
-    seq = _resolve_sequence(db, sequence_id, raw_sequence)
-    result = resistance_predictor.scan_known_resistance(seq, organism, gene)
+    seq, mol_type = _resolve_sequence_and_molecule_type(db, sequence_id, raw_sequence)
+    result = resistance_predictor.scan_known_resistance(seq, organism, gene, molecule_type=mol_type)
     return TaskResult(status="ok", data=result)

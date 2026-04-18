@@ -80,7 +80,7 @@ class PhyloTreeRequest(BaseModel):
 
 class TrainModelRequest(BaseModel):
     organism: str
-    model_type: str = Field("hotspot", description="hotspot, evolution, or resistance")
+    model_type: str = Field("hotspot", description="hotspot only (resistance ML training disabled)")
     limit: int = Field(100, ge=10, le=500)
 
 

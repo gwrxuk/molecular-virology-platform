@@ -49,10 +49,14 @@ Dockerized platform for viral genomics dataset collection, sequence analysis, an
 - **Pairwise Alignment** — global/local alignment with identity scoring
 
 ### ML Prediction
-- **Mutation Hotspot Prediction** — Random Forest trained on genomic site features
-- **Evolution Trajectory** — time-series mutation accumulation forecasting
-- **Drug Resistance Prediction** — Gradient Boosting classifier + known marker database
-- Known resistance markers for Influenza, HIV-1, Hepatitis C
+- **Mutation Hotspot Prediction** — Random Forest trained on **observed** mutation counts vs a reference sequence in your database (no synthetic labels)
+- **Evolution Trajectory** — regression on **dated** sequences vs earliest reference (mutation counts from real alignments)
+- **Drug Resistance** — **literature-based amino-acid rules** only: curated positions are compared to the submitted **protein** sequence; nucleotide-only input returns inconclusive (no random or fabricated classifier labels)
+
+### Data integrity
+- Sequences come from **NCBI Entrez** and **UniProt** APIs only (no bundled fake genomes).
+- Drug resistance **ML training with random labels was removed**; resistance calls use real residues at curated coordinates when the input is protein.
+- Set a **real `NCBI_EMAIL`** for Entrez; a placeholder `example.com` address logs a warning.
 
 ## Quick Start
 
@@ -87,10 +91,15 @@ curl -X POST http://localhost:8000/api/v1/analysis/mutations \
   -H "Content-Type: application/json" \
   -d '{"organism": "SARS-CoV-2", "limit": 100}'
 
-# Train a mutation hotspot model
+# Train a mutation hotspot model (uses observed mutations vs reference in DB)
 curl -X POST http://localhost:8000/api/v1/predict/train \
   -H "Content-Type: application/json" \
   -d '{"organism": "Influenza A virus", "model_type": "hotspot"}'
+
+# Rule-based resistance scan (protein sequences / UniProt rows use molecule_type=protein)
+curl -X POST http://localhost:8000/api/v1/predict/resistance \
+  -H "Content-Type: application/json" \
+  -d '{"sequence_id": 1, "organism": "Influenza A virus"}'
 
 # Predict mutation hotspots
 curl -X POST http://localhost:8000/api/v1/predict/hotspots \

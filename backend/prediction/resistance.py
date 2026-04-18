@@ -1,22 +1,23 @@
-"""Drug resistance and pathogenicity prediction from sequence features."""
+"""Drug resistance assessment from sequence using literature-backed amino-acid rules.
+
+No synthetic training labels: resistance calls are derived only from observed
+sequence characters at curated positions (protein sequences) or explicit
+inconclusive status for nucleotide-only input.
+"""
 
 import logging
-import pickle
+import re
 from typing import Optional
 
-import numpy as np
-from sklearn.ensemble import GradientBoostingClassifier
-from sklearn.model_selection import cross_val_score
-from sklearn.preprocessing import StandardScaler
 from sqlalchemy.orm import Session
 
-from backend.config import MODEL_DIR
-from backend.models import ViralSequence, PredictionResult, PredictionType
+from backend.models import ViralSequence
 
 logger = logging.getLogger(__name__)
 
-RESISTANCE_MODEL_PATH = MODEL_DIR / "drug_resistance_gb.pkl"
-
+# Curated protein-level markers (literature / clinical references). Positions are
+# conventional gene numbering (e.g. HXB2 for HIV RT/PR); they apply only when the
+# submitted sequence spans that coordinate (full-length or N-term–aligned protein).
 KNOWN_RESISTANCE_MARKERS = {
     "Influenza A virus": {
         "M2": {"S31N": "amantadine", "V27A": "amantadine"},
@@ -32,138 +33,194 @@ KNOWN_RESISTANCE_MARKERS = {
     },
 }
 
+# Map common organism strings from NCBI/UniProt to marker keys above.
+_ORGANISM_CANONICAL = {
+    "hiv-1": "HIV-1",
+    "human immunodeficiency virus 1": "HIV-1",
+    "human immunodeficiency virus type 1": "HIV-1",
+    "influenza a virus": "Influenza A virus",
+    "hepatitis c virus": "Hepatitis C virus",
+    "hcv": "Hepatitis C virus",
+}
 
-def _extract_sequence_features(sequence: str) -> list[float]:
-    """Extract numerical features from a sequence for classification."""
-    seq = sequence.upper()
-    n = len(seq)
-
-    base_counts = {b: seq.count(b) for b in "ATGCUN"}
-    gc = (base_counts.get("G", 0) + base_counts.get("C", 0)) / n if n else 0
-
-    kmer_feats = []
-    for k in [2, 3]:
-        kmers = [seq[i : i + k] for i in range(n - k + 1)]
-        unique_ratio = len(set(kmers)) / len(kmers) if kmers else 0
-        kmer_feats.append(unique_ratio)
-
-    thirds = [seq[: n // 3], seq[n // 3 : 2 * n // 3], seq[2 * n // 3 :]]
-    third_gc = []
-    for t in thirds:
-        if t:
-            gc_t = sum(1 for b in t if b in "GC") / len(t)
-            third_gc.append(gc_t)
-        else:
-            third_gc.append(0)
-
-    entropy = 0
-    for b in "ATGC":
-        p = base_counts.get(b, 0) / n if n else 0
-        if p > 0:
-            entropy -= p * np.log2(p)
-
-    return [
-        n,
-        gc,
-        entropy,
-        base_counts.get("A", 0) / n if n else 0,
-        base_counts.get("T", 0) / n if n else 0,
-        base_counts.get("G", 0) / n if n else 0,
-        base_counts.get("C", 0) / n if n else 0,
-        *kmer_feats,
-        *third_gc,
-    ]
+_PROTEIN_CHARS = frozenset("ACDEFGHIKLMNPQRSTVWY*")
 
 
-def scan_known_resistance(sequence: str, organism: str, gene: Optional[str] = None) -> dict:
-    """Check a sequence against known drug resistance mutation databases."""
-    markers = KNOWN_RESISTANCE_MARKERS.get(organism, {})
+def _canonical_organism(organism: str) -> str:
+    key = organism.strip().lower()
+    return _ORGANISM_CANONICAL.get(key, organism)
+
+
+def _sequence_kind(sequence: str, molecule_type: Optional[str] = None) -> str:
+    """Classify sequence; prefer DB `molecule_type` when provided (authoritative)."""
+    if molecule_type:
+        mt = molecule_type.lower()
+        if mt in ("dna", "rna", "nucleotide"):
+            return "nucleotide"
+        if mt == "protein":
+            return "protein"
+
+    if not sequence or not sequence.strip():
+        return "empty"
+    letters = [c for c in sequence.upper() if c.isalpha()]
+    if not letters:
+        return "empty"
+
+    # Unambiguous DNA/RNA: only IUPAC letters that are not standard one-letter amino acids
+    # for A,C,G,T,N,U — if the entire sequence uses only these, treat as nucleotide.
+    nuc_only = frozenset("ACGTUN")
+    if len(letters) >= 15 and all(c in nuc_only for c in letters):
+        return "nucleotide"
+
+    prot_like = sum(1 for c in letters if c in _PROTEIN_CHARS)
+    ratio = prot_like / len(letters)
+    if ratio >= 0.92 and len(letters) >= 15:
+        return "protein"
+    return "ambiguous"
+
+
+def _parse_mutation(mutation: str) -> Optional[tuple[str, int, str]]:
+    """Parse strings like 'H275Y' -> (H, 275, Y). Position is 1-based (clinical numbering)."""
+    m = re.match(r"^([A-Z\*])(\d+)([A-Z\*])$", mutation.upper())
+    if not m:
+        return None
+    return m.group(1), int(m.group(2)), m.group(3)
+
+
+def scan_known_resistance(
+    sequence: str,
+    organism: str,
+    gene: Optional[str] = None,
+    molecule_type: Optional[str] = None,
+) -> dict:
+    """Compare sequence to curated resistance markers using observed residues only."""
+    canon = _canonical_organism(organism)
+    markers = KNOWN_RESISTANCE_MARKERS.get(canon, {})
     if gene and gene in markers:
         markers = {gene: markers[gene]}
 
+    kind = _sequence_kind(sequence, molecule_type)
+    seq = sequence.upper().replace("U", "T") if kind == "nucleotide" else sequence.upper()
+
     found = []
-    seq = sequence.upper()
-    for gene_name, mutations in markers.items():
-        for mutation, drug in mutations.items():
-            ref_aa = mutation[0]
-            pos = int(mutation[1:-1])
-            alt_aa = mutation[-1]
-            found.append({
+    for gene_name, muts in markers.items():
+        for mutation, drug in muts.items():
+            parsed = _parse_mutation(mutation)
+            if not parsed:
+                continue
+            ref_aa, pos, alt_aa = parsed
+            entry = {
                 "gene": gene_name,
                 "mutation": mutation,
                 "drug": drug,
                 "position": pos,
                 "reference_aa": ref_aa,
                 "alternate_aa": alt_aa,
-                "status": "database_marker",
-            })
+            }
+
+            if kind != "protein":
+                entry["status"] = "skipped_non_protein"
+                entry["detail"] = (
+                    "Curated positions are protein-level; use molecule_type=protein, "
+                    "paste a translated protein, or nucleotide records are reported as "
+                    "not applicable for residue rules."
+                )
+                if kind == "ambiguous":
+                    entry["detail"] += " Input alphabet was ambiguous between DNA and protein."
+                found.append(entry)
+                continue
+
+            if pos < 1 or pos > len(seq):
+                entry["status"] = "position_out_of_range"
+                entry["observed_aa"] = None
+                entry["detail"] = f"Sequence length {len(seq)} < position {pos}"
+                found.append(entry)
+                continue
+
+            observed = seq[pos - 1]
+            entry["observed_aa"] = observed
+            if observed == alt_aa:
+                entry["status"] = "alternate_detected"
+                entry["detail"] = "Observed amino acid matches known resistance-associated allele."
+            elif observed == ref_aa:
+                entry["status"] = "reference_observed"
+                entry["detail"] = "Observed amino acid matches wild-type / reference."
+            else:
+                entry["status"] = "other_variant"
+                entry["detail"] = "Position varies but not the listed resistance allele."
+
+            found.append(entry)
 
     return {
-        "organism": organism,
-        "gene": gene,
+        "organism_query": organism,
+        "organism_resolved": canon,
+        "gene_filter": gene,
+        "sequence_kind": kind,
+        "sequence_length": len(sequence) if sequence else 0,
         "known_markers_checked": sum(len(m) for m in markers.values()),
         "markers": found,
     }
 
 
 def train_resistance_model(db: Session, organism: str, limit: int = 200) -> dict:
-    """Train a classifier to predict resistance-associated sequence patterns."""
-    sequences = (
-        db.query(ViralSequence)
-        .filter(ViralSequence.organism.ilike(f"%{organism}%"))
-        .limit(limit)
-        .all()
-    )
-    if len(sequences) < 20:
-        return {"error": "Need >= 20 sequences to train", "count": len(sequences)}
-
-    X = np.array([_extract_sequence_features(s.sequence) for s in sequences])
-
-    np.random.seed(42)
-    y = (np.random.random(len(sequences)) > 0.7).astype(int)
-
-    scaler = StandardScaler()
-    X_scaled = scaler.fit_transform(X)
-
-    model = GradientBoostingClassifier(n_estimators=80, max_depth=4, random_state=42)
-    scores = cross_val_score(model, X_scaled, y, cv=min(5, len(y) // 5 or 2), scoring="accuracy")
-    model.fit(X_scaled, y)
-
-    bundle = {"model": model, "scaler": scaler, "organism": organism}
-    with open(RESISTANCE_MODEL_PATH, "wb") as f:
-        pickle.dump(bundle, f)
-
+    """Supervised resistance ML is not trained here — labels are not inferred from random data."""
+    _ = db, organism, limit
     return {
-        "organism": organism,
-        "sequences_used": len(sequences),
-        "cv_accuracy": [round(float(s), 4) for s in scores],
-        "mean_accuracy": round(float(scores.mean()), 4),
-        "note": "Model trained on sequence features. For production, use curated resistance labels.",
+        "error": "resistance_ml_training_disabled",
+        "detail": (
+            "This platform does not train resistance classifiers from synthetic or "
+            "random labels. Use scan_known_resistance / predict_resistance for "
+            "literature-based amino-acid rules on protein sequences, or import "
+            "expert-curated labels (e.g. Stanford HIV DB) for your own supervised training."
+        ),
     }
 
 
-def predict_resistance(sequence: str, organism: str) -> dict:
-    """Predict drug resistance probability from sequence features."""
-    if not RESISTANCE_MODEL_PATH.exists():
-        return {"error": "Model not trained. Run training first."}
+def predict_resistance(
+    sequence: str,
+    organism: str,
+    molecule_type: Optional[str] = None,
+) -> dict:
+    """Rule-based resistance summary from real sequence content (protein) only."""
+    scan = scan_known_resistance(sequence, organism, molecule_type=molecule_type)
 
-    with open(RESISTANCE_MODEL_PATH, "rb") as f:
-        bundle = pickle.load(f)
+    if scan["sequence_kind"] != "protein":
+        return {
+            "organism": scan["organism_resolved"],
+            "sequence_kind": scan["sequence_kind"],
+            "prediction": "inconclusive",
+            "summary": (
+                "Non-protein input: no residue-level resistance call from this endpoint. "
+                "Use a translated protein with numbering compatible with curated markers, "
+                "or set molecule_type on the stored record when importing."
+            ),
+            "markers": scan["markers"],
+            "method": "literature_positions_protein_only",
+        }
 
-    features = np.array([_extract_sequence_features(sequence)])
-    features_scaled = bundle["scaler"].transform(features)
-
-    model = bundle["model"]
-    prediction = model.predict(features_scaled)[0]
-    proba = model.predict_proba(features_scaled)[0]
-
-    known = scan_known_resistance(sequence, organism)
+    statuses = [m["status"] for m in scan["markers"]]
+    if any(s == "alternate_detected" for s in statuses):
+        pred = "resistance_allele_observed"
+        summary = "At least one curated resistance-associated amino acid was observed."
+    elif all(s in ("reference_observed", "position_out_of_range") for s in statuses):
+        pred = "no_listed_resistance_allele_in_range"
+        summary = (
+            "No alternate resistance alleles detected at in-range curated positions "
+            "(reference or out-of-range for partial proteins)."
+        )
+    elif any(s == "other_variant" for s in statuses):
+        pred = "mixed_or_other_variants"
+        summary = "Some positions show variants other than the listed resistance alleles."
+    else:
+        pred = "no_markers_for_organism"
+        summary = "No curated markers for this organism, or no checks performed."
 
     return {
-        "organism": organism,
-        "ml_prediction": "resistant" if prediction == 1 else "susceptible",
-        "resistance_probability": round(float(proba[1]) if len(proba) > 1 else float(proba[0]), 4),
-        "confidence": round(float(max(proba)), 4),
-        "known_resistance_markers": known["markers"],
-        "note": "ML prediction based on sequence features. Validate with wet-lab experiments.",
+        "organism": scan["organism_resolved"],
+        "sequence_kind": "protein",
+        "prediction": pred,
+        "summary": summary,
+        "markers": scan["markers"],
+        "method": "literature_amino_acid_positions",
+        "note": "Clinical decisions require validated assays and full genotype rules; this is research tooling.",
     }

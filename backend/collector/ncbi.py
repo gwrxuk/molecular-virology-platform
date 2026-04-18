@@ -18,6 +18,12 @@ Entrez.email = NCBI_EMAIL
 if NCBI_API_KEY:
     Entrez.api_key = NCBI_API_KEY
 
+if NCBI_EMAIL and "example.com" in NCBI_EMAIL.lower():
+    logger.warning(
+        "NCBI_EMAIL looks like a placeholder (example.com). NCBI Entrez guidelines "
+        "require a real contact address — set NCBI_EMAIL before production use."
+    )
+
 
 def search_viral_sequences(
     query: str,
